@@ -13,7 +13,8 @@
 // code, fetch a ghost, send a report or list a route of yours in COMMUNITY. Edit keys for routes you publish stay in this page's storage.
 // It also sends BoxRun's anonymous counts (docs/BOXRUN-MEASUREMENT.md 5.4) unless OPTIONS > MORE > COUNTS is off: each
 // is rebuilt here from a fixed list of fields (an event name, small whole numbers, BoxRun's version, public short codes),
-// so nothing else can leave.
+// so nothing else can leave. When api.boxrun.gg can't be reached or stalls, it reads the library's public answers from
+// a read-only copy at boxrungg.github.io/library (COPY below), with no cookies and nothing of this page's storage.
 //
 // Request: #<seq>:<op> with op one of (values URL-encoded):
 //   put:<key>:<value>   app:<key>:<value> (append)   del:<key>   dump:<k>   ping
@@ -40,6 +41,23 @@ var API = "https://api.boxrun.gg/v1";
 // line above (the staging loaders swap that exact line for their cfg.txt's api=, so the test is on its value).
 if (/^https:\/\/api\.boxrun\.gg\//.test(API) && !/^(save\.boxrun\.gg|boxrungg\.github\.io)$/.test(location.hostname))
 	API = "https://jb7sar7xfh.execute-api.us-east-1.amazonaws.com/v1";
+// The library's read-only copy (12-02, work/russia/REPORT-w1035.md): some Russian networks freeze a connection to AWS after
+// about 16 KB, so the featured answer (~68 KB) and route ghosts stalled while GitHub Pages loads whole. tools/mirror's
+// hourly Action copies every answer the library and its imports read (featured, each listed route's fetch and ghost, the
+// week pages) here, byte for byte, each at copyFile(its request). A featured, fetch, ghost or keyless wweek job whose
+// first try fails as offline or stalls (call()) is answered from the copy, marked " ~~ CP <unix s it was built>" on the
+// answers that have segments (featured, fetch, wweek; older games skip it); a ghost line is anchored in every game, so it
+// comes as the API's. The copy failing too, the API's tries go on as before. Counts, writes and keyed reads never go there.
+// Once a call has come from the copy after the API failed, such jobs go to the copy first for COPY_FIRST ms (the API when
+// the copy doesn't have it): a network that froze one connection to the API stalls the next calls on it too, and each
+// would wait out a TIMEOUT before its copy (a starter set import is a fetch and a ghost). A fetch, ghost or counted
+// featured job the copy answers first also sends its API GET once, its answer ignored (ping): the request reaches the
+// server even where the answer freezes, so the player is still counted (review w1039 3).
+// A copy older than its job's limit is as good as not there (review w1039 2: the build keeps the last good copy when
+// it can't make one, so it can be days old, and a game offered an "update" back to an older version, or put an older
+// ghost back): COPY_OLD for featured, keyless week pages and an unpinned fetch, which change; COPY_OLD_PINNED for a
+// pinned fetch and a ghost (always pinned), which don't, short of a route taken down.
+var COPY = "https://boxrungg.github.io/library", COPY_FIRST = 600000, copyFirst = 0, COPY_OLD = 3 * 3600, COPY_OLD_PINNED = 24 * 3600;
 var JOB = /^[a-z0-9]{1,16}$/, MAX_JOBS = 8, STAGE_MAX = 460000, TRIES = 3, TIMEOUT = 20000;
 var jobs = {}, order = [];
 function dump() {
@@ -274,6 +292,55 @@ function done(j, text) { j.state = "done"; j.result = text; j.staged = []; }
 function code6(code) { return String(code).toUpperCase().replace(/^BR-?/, "").split(".")[0]; }
 function codeOk(code) { return /^(BR-?)?[0-9A-Z]{6}(\.[0-9]{1,4})?$/i.test(code); }
 function under(s) { return s ? String(s).replace(/ /g, "_") : "-"; }
+// a code as the copy names it: BR-, upper case, the API's typo letters read as it reads them (codes.py), ".<version>" kept
+function copyCode(code) {
+	var v = /\.(\d{1,4})$/.exec(String(code));
+	return "BR-" + code6(code).replace(/O/g, "0").replace(/[IL]/g, "1") + (v ? "." + parseInt(v[1], 10) : "");
+}
+// the copy's file for a request (tools/mirror/build_copy.py copy_file): "/featured?count=0" is "v1/featured/count-0.json"
+function copyFile(path) {
+	var at = path.indexOf("?"), p = at < 0 ? path : path.slice(0, at), q = at < 0 ? "" : path.slice(at + 1);
+	return "v1" + p + (q ? "/" + q.replace(/=/g, "-").replace(/&/g, "_") : "") + ".json";
+}
+// one file of the copy as text, under a try's timer (tryTimer); a file it doesn't hold (404) fails. when(t): the copy
+// host's time of the answer in unix s, from its Expires (GitHub Pages: the answer's time plus its max-age, 600 s; a
+// header any origin may read), or null without one
+function copyRead(file, when) {
+	var ctl = typeof AbortController === "function" ? new AbortController() : null, timer = tryTimer(ctl);
+	return fetch(COPY + "/" + file, { method: "GET", signal: ctl ? ctl.signal : undefined, credentials: "omit" })
+		.then(function (r) {
+			if (!r.ok) throw new Error("not in the copy");
+			if (when) { var x = Date.parse(r.headers && r.headers.get ? r.headers.get("expires") || "" : ""); when(isNaN(x) || x <= 0 ? null : x / 1000 - 600); }
+			return bodyText(r, timer);
+		})
+		.then(function (t) { timer.stop(); return t; }, function (e) { timer.stop(); throw e; });
+}
+// j's answer from the copy (j.copy: the request it stands for, j.old: its age limit in s, j.mark: add " ~~ CP <built>"),
+// read as the API's answer is (ok); otherwise() when the copy can't give it (unreachable, stalled, not there, past its
+// age, odd), so the API's tries go on. answered() once the copy has answered.
+function fromCopy(j, ok, otherwise, apiFailed, answered) {
+	j.copied = true;
+	// the age by the copy host's clock (review w1041 1: a PC clock hours fast stopped the copy, one slow let an old one in)
+	var hostNow = null;
+	Promise.all([copyRead(copyFile(j.copy)), copyRead("manifest.json", function (t) { hostNow = t; })]).then(function (got) {
+		if (jobs[j.id] !== j || j.state !== "working") return;
+		var built = JSON.parse(got[1]).built, now = hostNow !== null ? hostNow : Date.now() / 1000;
+		if (!(typeof built === "number" && built > 0 && now - built <= j.old)) throw new Error("no copy that new");
+		var t = ok(JSON.parse(got[0]));
+		done(j, j.mark ? t + " ~~ CP " + Math.floor(built) : t);
+		if (apiFailed) copyFirst = Date.now() + COPY_FIRST;
+		if (answered) answered();
+	}).then(null, function () { if (jobs[j.id] === j && j.state === "working") otherwise(); });
+}
+// one GET the API is told of and whose answer is ignored: no cookies, dropped at the headers or after TIMEOUT
+function ping(url) {
+	var ctl = typeof AbortController === "function" ? new AbortController() : null;
+	var t = setTimeout(function () { if (ctl) ctl.abort(); }, TIMEOUT);
+	try {
+		fetch(url, { method: "GET", signal: ctl ? ctl.signal : undefined, credentials: "omit" })
+			.then(function () { clearTimeout(t); if (ctl) ctl.abort(); }, function () { clearTimeout(t); });
+	} catch (e) { clearTimeout(t); }
+}
 // the COMMUNITY shelf's routes as " ~~ S ..." segments; an odd item is left out, never the answer. Up to SHELF_MAX a
 // list (shelf.py LIST_MAX, 170 since 11-20 (lens 11-21), 120 from 11-18; 40 from 11-08; was 12).
 // Route finding (11-18, work/routefind/design-D BUILD.md piece 2), once a route, in segments older games skip:
@@ -334,6 +401,10 @@ function countFrom(v) {
 }
 var COUNT_KINDS = ["sample", "pack", "community", "own"], COUNT_RUNS = ["start", "finish", "count"], COUNT_CODES = 20, COUNT_MAX = 512;
 var COUNT_PER_CODE = ["started", "finished"];
+// The in-game questions' answers (11-26 bad-actor review decision 4, count.py ASK and BANDS): q hear or helped, a from
+// its list (none: shown and closed without a tap), and on helped band, the install's age bucket's lower edge
+var COUNT_ASK_HEAR = ["video", "guide", "gamebanana", "friend", "discord", "other", "skip", "none"];
+var COUNT_ASK_HELPED = ["yes", "little", "notyet", "skip", "none"], COUNT_BAND = [1, 2, 7, 14];
 function countBody(text) {
 	var d = JSON.parse(text), b = {};
 	var int = function (v, hi) { if (typeof v !== "number" || Math.floor(v) !== v || v < 0 || v > hi) throw new Error("a count out of range"); return v; };
@@ -378,28 +449,66 @@ function countBody(text) {
 			b[f] = {};
 			ks.forEach(function (c) { b[f][code(c)] = int(d[f][c], 999); });
 		});
+	} else if (d.e === "ask") {
+		var answers = d.q === "hear" ? COUNT_ASK_HEAR : d.q === "helped" ? COUNT_ASK_HELPED : null;
+		if (!answers || answers.indexOf(d.a) < 0) throw new Error("bad answer");
+		b.q = d.q; b.a = d.a;
+		if (d.q === "helped") { if (COUNT_BAND.indexOf(d.band) < 0) throw new Error("bad band"); b.band = d.band; }
 	} else throw new Error("unknown count");
 	var out = JSON.stringify(b);
 	if (out.length > COUNT_MAX) throw new Error("too long");
 	return out;
 }
+// The timer of one try (call, countCall): TIMEOUT up to the answer's headers, then TIMEOUT from each piece of its body,
+// so only TIMEOUT with no bytes ends a try (review w1006 finding 1: a timer over the whole answer failed slow links that
+// work, MN-376: no fixed waits for internet slowness). stop() ends it; tick() starts its TIMEOUT again.
+function tryTimer(ctl) {
+	var t = { gone: false, id: null, reader: null };
+	t.tick = function () { clearTimeout(t.id); t.id = setTimeout(function () {
+		t.gone = true;
+		if (ctl) ctl.abort();
+		if (t.reader) try { t.reader.cancel().then(null, function () {}); } catch (e) { /* gone */ }
+	}, TIMEOUT); };
+	t.stop = function () { clearTimeout(t.id); };
+	t.tick();
+	return t;
+}
+// An answer's body as text, read piece by piece with each piece starting the try's timer again (tryTimer). A body cut
+// off by the timer fails (a cancelled reader reads as done, so the timer's own flag says it). Without a body stream (an
+// older browser) the whole body is read at once, under the timer as it stands.
+function bodyText(r, timer) {
+	timer.tick();             // the headers are in: TIMEOUT from them (review w1008 finding 5)
+	if (!r.body || typeof r.body.getReader !== "function" || typeof TextDecoder !== "function") return r.text();
+	var rd = r.body.getReader(), dec = new TextDecoder(), out = "";
+	timer.reader = rd;
+	function more() {
+		return rd.read().then(function (c) {
+			if (timer.gone) throw new Error("timed out");
+			if (c.done) return out + dec.decode();
+			if (c.value && c.value.length) { timer.tick(); out += dec.decode(c.value, { stream: true }); }
+			return more();
+		});
+	}
+	return more();
+}
 // One try, never repeated (review L1): a POST whose answer was lost may still have been counted, so trying again could
-// count it twice. The game never waits on a count.
+// count it twice. The game never waits on a count. A refused count's body is read under the try's timer, and a body
+// that fails to arrive ends the job (review w1006 finding 8: it held the job, which the game polled for the session).
 function countCall(j, body) {
 	var ctl = typeof AbortController === "function" ? new AbortController() : null;
-	var timer = setTimeout(function () { if (ctl) ctl.abort(); }, TIMEOUT);
+	var timer = tryTimer(ctl);
 	fetch(API + "/count", { method: "POST", headers: { "content-type": "text/plain" }, body: body,
 		signal: ctl ? ctl.signal : undefined, credentials: "omit" })
 		.then(function (r) {
-			clearTimeout(timer);
-			if (r.ok) { done(j, "K"); return; }
-			if (r.status === 404) { fail(j, "not_found the API takes no counts"); return; }
-			return r.text().then(function (t) {
+			if (r.ok) { timer.stop(); done(j, "K"); return; }
+			if (r.status === 404) { timer.stop(); fail(j, "not_found the API takes no counts"); return; }
+			return bodyText(r, timer).then(function (t) {
+				timer.stop();
 				var b = null;
 				try { b = JSON.parse(t); } catch (e) { b = null; }
 				fail(j, (b && b.error || "server") + " " + (b && b.message || "the server answered " + r.status));
 			});
-		}, function () { clearTimeout(timer); fail(j, "offline the counts can't be sent"); });
+		}).then(null, function () { timer.stop(); fail(j, "offline the counts can't be sent"); });
 }
 // the weekly board as " ~~ W" segments (the featured answer and the week job); an odd row is left out, never the answer
 var WEEK_ID = /^\d{4}-\d\d-\d\d(-\d{1,3})?$/, ENTRY = /^[0-9a-f]{12}$/, HERO = /^hero_[a-z0-9_]{1,30}$/;
@@ -509,6 +618,7 @@ function weekJob(j, verb, args) {
 	}
 	if (!WEEK_ID.test(wid)) return fail(j, "bad_request not a week");
 	var key = weekKey(wid);
+	if (verb === "wweek" && !key) { j.copy = "/weeks/" + wid; j.mark = true; j.old = COPY_OLD; }      // read-only without a key: the copy has it
 	if (verb === "wweek") return call(j, "GET", "/weeks/" + wid, null, key || null, function (b) { return pageText(b, key); });
 	if (verb === "week") {
 		if (!key) return done(j, "Y -");
@@ -546,6 +656,8 @@ function start(j, verb, args) {
 		try { body = countBody(args.join(":")); } catch (e) { return fail(j, "bad_request " + e.message); }
 		return countCall(j, body);
 	}
+	// the featured answer is the same with or without ?count=0; the copy holds the uncounted read's
+	if (verb === "featured") { j.copy = "/featured?count=0"; j.mark = true; j.old = COPY_OLD; j.ping = args[0] !== "0"; }
 	if (verb === "featured") return call(j, "GET", "/featured" + (args[0] === "0" ? "?count=0" : ""), null, null, function (b) {
 		var t = "F -";
 		if (b.code) {
@@ -567,6 +679,8 @@ function start(j, verb, args) {
 	if (idem && /^[a-z0-9-]{8,64}$/.test(idem)) j.idem = idem;       // the API takes 8-64 characters
 	if (verb !== "pub" && !codeOk(code)) return fail(j, "bad_code not a BoxRun short code");
 	var path = "/routes/" + encodeURIComponent(code);
+	if (verb === "fetch") { j.copy = "/routes/" + copyCode(code); j.mark = true; j.old = /\.\d+$/.test(code) ? COPY_OLD_PINNED : COPY_OLD; j.ping = true; }
+	if (verb === "ghost") { j.copy = "/routes/" + copyCode(code) + "/ghost"; j.old = COPY_OLD_PINNED; j.ping = true; }
 	if (verb === "fetch") return call(j, "GET", path, null, null, function (b) {
 		var t = "R " + b.code + "." + b.version + " " + b.latest + " " + b.sum + " " + b.br1;
 		if (b.ghost) t += " ~~ G " + b.ghost.hero + " " + b.ghost.souls + " " + b.ghost.time + " " + b.ghost.chars + " " + under(b.ghost.runner);
@@ -630,33 +744,45 @@ function start(j, verb, args) {
 // TRIES times; anything else is the answer. pub and upd send an Idempotency-Key, so a retry can't publish twice.
 function call(j, method, path, body, key, ok, tries) {
 	tries = (tries || 0) + 1;
+	if (tries === 1 && j.copy && !j.copied && Date.now() < copyFirst)       // the copy first (COPY_FIRST), then the API
+		return fromCopy(j, ok, function () { call(j, method, path, body, key, ok); }, false, function () { if (j.ping) ping(API + path); });
 	var headers = {}, ctl = typeof AbortController === "function" ? new AbortController() : null;
 	if (body !== null) headers["content-type"] = "application/json";
 	if (key) headers["authorization"] = "Bearer " + key;
 	if (method === "POST" && !/report$/.test(path)) headers["idempotency-key"] = j.idem;
-	var timer = setTimeout(function () { if (ctl) ctl.abort(); }, TIMEOUT);
+	var timer = tryTimer(ctl);
+	// a job the game dropped (drop:) or MAX_JOBS pushed out isn't tried again (review w1008 finding 4)
 	function again(error) {
-		if (tries < TRIES) setTimeout(function () { call(j, method, path, body, key, ok, tries); }, 1000 * tries * tries);
+		if (jobs[j.id] !== j || j.state !== "working") return;
+		if (tries < TRIES) setTimeout(function () { if (jobs[j.id] === j) call(j, method, path, body, key, ok, tries); }, 1000 * tries * tries);
 		else fail(j, error);
 	}
+	// the try's timer runs until the body is read, TIMEOUT from each piece of it (tryTimer), and a body that fails to arrive
+	// is a failed try (w1003, 11-30: a body that stopped partway held the job for good, and the starter set said "Loading"
+	// for good; review w1006 finding 1: a slow body that keeps coming isn't cut off)
 	fetch(API + path, { method: method, headers: headers, body: body === null ? undefined : body,
 		signal: ctl ? ctl.signal : undefined, credentials: "omit" })
-		.then(function (r) {
-			clearTimeout(timer);
-			return r.text().then(function (t) {
-				var b = null;
-				try { b = JSON.parse(t); } catch (e) { b = null; }
-				// a 429 without our error code is API Gateway's whole-API throttle (a launch-day rush): wait and retry
-				// (the weekly board's 409s are answers: no week on, or another route's week)
-				var busy = r.status === 409 && !(b && /^(no_week|not_this_week)$/.test(b.error));
-				if (r.status >= 500 || busy || (r.status === 429 && !(b && b.error))) return again((b && b.error || "server") + " " + (b && b.message || "the server had a problem"));
-				if (!r.ok || !b) return fail(j, (b && b.error || "server") + " " + (b && b.message || "odd answer from the server") +
-					(r.status === 429 ? " (" + (r.headers.get("retry-after") || "60") + " s)" : ""));
-				// a write the answer needs that doesn't fit (pub's edit key; 3.2.1 r1, review finding 16): "full", so the game makes
-				// room and asks the same publish again, which the API answers with the same code and key (its idempotency key)
-				try { done(j, ok(b)); } catch (e) { fail(j, isFull(e) ? "full The save space is full. Delete routes you don't play, then SHARE again." : "server odd answer from the server"); }
-			});
-		}, function () { clearTimeout(timer); again("offline the online library can't be reached"); });
+		.then(function (r) { return bodyText(r, timer).then(function (t) { return [r, t]; }); })
+		.then(function (rt) {
+			timer.stop();
+			var r = rt[0], t = rt[1];
+			var b = null;
+			try { b = JSON.parse(t); } catch (e) { b = null; }
+			// a 429 without our error code is API Gateway's whole-API throttle (a launch-day rush): wait and retry
+			// (the weekly board's 409s are answers: no week on, or another route's week)
+			var busy = r.status === 409 && !(b && /^(no_week|not_this_week)$/.test(b.error));
+			if (r.status >= 500 || busy || (r.status === 429 && !(b && b.error))) return again((b && b.error || "server") + " " + (b && b.message || "the server had a problem"));
+			if (!r.ok || !b) return fail(j, (b && b.error || "server") + " " + (b && b.message || "odd answer from the server") +
+				(r.status === 429 ? " (" + (r.headers.get("retry-after") || "60") + " s)" : ""));
+			// a write the answer needs that doesn't fit (pub's edit key; 3.2.1 r1, review finding 16): "full", so the game makes
+			// room and asks the same publish again, which the API answers with the same code and key (its idempotency key)
+			try { done(j, ok(b)); } catch (e) { fail(j, isFull(e) ? "full The save space is full. Delete routes you don't play, then SHARE again." : "server odd answer from the server"); }
+		}, function () {
+			timer.stop();
+			var off = function () { again("offline the online library can't be reached"); };
+			// unreachable or stalled (no headers, or the body stopped): a job the copy holds is read from it, once
+			if (j.copy && !j.copied && jobs[j.id] === j) fromCopy(j, ok, off, true); else off();
+		});
 }
 
 function handle() {
