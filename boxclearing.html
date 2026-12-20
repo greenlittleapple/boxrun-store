@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- Box Clearing's save page (S1, not published). The map's hidden panel (bc_save.js) loads it in Steam's in-game browser
+     and keeps the run in this page's localStorage, on the player's PC. Requests ride in the URL fragment, never sent to a
+     server: "#<seq>:<op>", ops get:<key>, put:<key>:<value>, del:<key>; the answer is the title "BCS <seq> <reply>"
+     (get answers "none" or "d 0/1 <value>", as BoxRun's save page does, so bc_save.js reads either). To use it: publish
+     this file on an https host (Marcus's decision) and set STORE_URL in bc_save.js to it. -->
+<html><head><meta charset="utf-8"><title>BCS</title></head><body><script>
+var KEY = /^[a-z]:[a-z0-9_]{1,40}$/;
+function answer(op) {
+	var f = op.split(":"), what = f[0];
+	if (what === "ping") return "pong";
+	var key = f[1] + ":" + f[2];
+	if (!KEY.test(key)) return "bad key";
+	if (what === "get") { var v = localStorage.getItem(key); return v === null ? "none" : "d 0/1 " + v; }
+	if (what === "put") { localStorage.setItem(key, f.slice(3).join(":")); return "ok"; }
+	if (what === "del") { localStorage.removeItem(key); return "ok"; }
+	return "bad op";
+}
+function handle() {
+	var h = location.hash.slice(1), at = h.indexOf(":");
+	if (at < 0) return;
+	var reply;
+	try { reply = answer(decodeURIComponent(h.slice(at + 1))); } catch (e) { reply = "err " + e; }
+	document.title = "BCS " + h.slice(0, at) + " " + reply;
+}
+window.addEventListener("hashchange", handle);
+handle();
+</script></body></html>
